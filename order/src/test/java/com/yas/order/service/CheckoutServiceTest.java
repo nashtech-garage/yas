@@ -2,12 +2,15 @@ package com.yas.order.service;
 
 import static com.yas.order.utils.SecurityContextUtils.setSubjectUpSecurityContext;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.instancio.Select.field;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.yas.commonlibrary.exception.ForbiddenException;
@@ -15,13 +18,18 @@ import com.yas.commonlibrary.exception.NotFoundException;
 import com.yas.order.mapper.CheckoutMapperImpl;
 import com.yas.order.model.Checkout;
 import com.yas.order.model.CheckoutItem;
+import com.yas.order.model.OrderAddress;
 import com.yas.order.model.enumeration.CheckoutState;
 import com.yas.order.repository.CheckoutItemRepository;
 import com.yas.order.repository.CheckoutRepository;
+import com.yas.order.repository.OrderAddressRepository;
+import com.yas.order.viewmodel.checkout.CheckoutItemPostVm;
 import com.yas.order.viewmodel.checkout.CheckoutPaymentMethodPutVm;
 import com.yas.order.viewmodel.checkout.CheckoutPostVm;
+import com.yas.order.viewmodel.checkout.CheckoutVm;
 import com.yas.order.viewmodel.product.ProductCheckoutListVm;
 import com.yas.order.viewmodel.product.ProductGetCheckoutListVm;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -30,18 +38,13 @@ import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.instancio.Instancio;
-import static org.instancio.Select.field;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.Mockito.mock;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
-import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.test.context.junit.jupiter.SpringExtension;
 
 @ExtendWith(SpringExtension.class)
@@ -60,6 +63,12 @@ class CheckoutServiceTest {
     @MockitoBean
     ProductService productService;
 
+    @MockitoBean
+    OrderAddressRepository orderAddressRepository;
+
+    @MockitoBean
+    TaxService taxService;
+
     @Autowired
     CheckoutService checkoutService;
 
@@ -75,7 +84,7 @@ class CheckoutServiceTest {
     void setUp() {
 
         checkoutPostVm = Instancio.of(CheckoutPostVm.class)
-                .supply(field(CheckoutPostVm.class, "shippingAddressId"), gen -> Long.toString(gen.longRange(1, 10000)))
+                .set(field(CheckoutPostVm.class, "shippingAddressId"), (String) null)
                 .create();
         checkoutCreated = Checkout.builder()
                 .id(checkoutId)
@@ -86,7 +95,6 @@ class CheckoutServiceTest {
                 .build();
         checkoutCreated.setCreatedBy("test-create-by");
         setSubjectUpSecurityContext(checkoutCreated.getCreatedBy());
-        when(SecurityContextHolder.getContext().getAuthentication().getPrincipal()).thenReturn(mock(Jwt.class));
 
         checkoutItems = checkoutPostVm.checkoutItemPostVms().stream()
                 .map(itemVm -> CheckoutItem.builder()
@@ -141,6 +149,99 @@ class CheckoutServiceTest {
 
         NotFoundException exception = assertThrows(NotFoundException.class, () -> checkoutService.createCheckout(checkoutPostVm));
         assertThat(exception).hasMessage("PRODUCT_NOT_FOUND");
+    }
+
+    @Test
+    void testCreateCheckout_whenShippingAddressHasTax_thenCalculateTaxAmounts() {
+        Long addressId = 99L;
+        Long productId = 1L;
+        Long taxClassId = 5L;
+        CheckoutPostVm postVm = new CheckoutPostVm(
+                "test@yas.com", "note", null, null, null,
+                String.valueOf(addressId),
+                List.of(new CheckoutItemPostVm(productId, "description", 2)));
+        ProductCheckoutListVm product = ProductCheckoutListVm.builder()
+                .id(productId)
+                .name("Product")
+                .price(100.0)
+                .taxClassId(taxClassId)
+                .build();
+        OrderAddress address = OrderAddress.builder()
+                .id(addressId)
+                .countryId(1L)
+                .stateOrProvinceId(2L)
+                .zipCode("10000")
+                .build();
+
+        when(productService.getProductInfomation(any(Set.class), anyInt(), anyInt()))
+                .thenReturn(Map.of(productId, product));
+        when(orderAddressRepository.findById(addressId)).thenReturn(Optional.of(address));
+        when(taxService.getTaxPercentByAddress(
+                taxClassId, address.getCountryId(), address.getStateOrProvinceId(), address.getZipCode()))
+                .thenReturn(10.0);
+        when(checkoutRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        CheckoutVm res = checkoutService.createCheckout(postVm);
+
+        assertThat(res.totalAmount()).isEqualByComparingTo("200.00");
+        assertThat(res.totalTax()).isEqualByComparingTo("20.00");
+        assertThat(res.checkoutItemVms())
+                .singleElement()
+                .satisfies(item -> {
+                    assertThat(item.productPrice()).isEqualByComparingTo("100.00");
+                    assertThat(item.taxAmount()).isEqualByComparingTo("20.00");
+                });
+        verify(taxService).getTaxPercentByAddress(
+                taxClassId, address.getCountryId(), address.getStateOrProvinceId(), address.getZipCode());
+    }
+
+    @Test
+    void testCreateCheckout_whenNoShippingAddress_thenTaxIsZero() {
+        when(productService.getProductInfomation(any(Set.class), anyInt(), anyInt())).thenReturn(productCheckoutListVmMap);
+        when(checkoutRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        CheckoutVm res = checkoutService.createCheckout(checkoutPostVm);
+
+        assertThat(res.totalTax()).isEqualByComparingTo(BigDecimal.ZERO);
+        assertThat(res.checkoutItemVms())
+                .allSatisfy(item -> assertThat(item.taxAmount()).isEqualByComparingTo(BigDecimal.ZERO));
+        verifyNoInteractions(orderAddressRepository, taxService);
+    }
+
+    @Test
+    void testCreateCheckout_whenProductNotFound_thenThrowNotFoundException() {
+        Long productId = 12345L;
+        CheckoutPostVm postVm = new CheckoutPostVm(
+                "test@yas.com", "note", null, null, null, null,
+                List.of(new CheckoutItemPostVm(productId, "description", 1)));
+
+        when(productService.getProductInfomation(any(Set.class), anyInt(), anyInt())).thenReturn(Map.of());
+
+        NotFoundException exception = assertThrows(NotFoundException.class, () -> checkoutService.createCheckout(postVm));
+        assertThat(exception).hasMessage("PRODUCT_NOT_FOUND");
+    }
+
+    @Test
+    void testCreateCheckout_whenShippingAddressNotFound_thenThrowNotFoundException() {
+        Long addressId = 999L;
+        Long productId = 1L;
+        CheckoutPostVm postVm = new CheckoutPostVm(
+                "test@yas.com", "note", null, null, null,
+                String.valueOf(addressId),
+                List.of(new CheckoutItemPostVm(productId, "description", 1)));
+        ProductCheckoutListVm product = ProductCheckoutListVm.builder()
+                .id(productId)
+                .name("Product")
+                .price(100.0)
+                .taxClassId(5L)
+                .build();
+
+        when(productService.getProductInfomation(any(Set.class), anyInt(), anyInt()))
+                .thenReturn(Map.of(productId, product));
+        when(orderAddressRepository.findById(addressId)).thenReturn(Optional.empty());
+
+        NotFoundException exception = assertThrows(NotFoundException.class, () -> checkoutService.createCheckout(postVm));
+        assertThat(exception).hasMessage("ADDRESS_NOT_FOUND");
     }
 
     @Test
