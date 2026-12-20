@@ -1,5 +1,6 @@
 package com.yas.order.service;
 
+import com.yas.commonlibrary.constants.MessageCode;
 import com.yas.commonlibrary.exception.NotFoundException;
 import com.yas.commonlibrary.utils.AuthenticationUtils;
 import com.yas.order.config.ServiceUrlConfig;
@@ -14,6 +15,7 @@ import io.github.resilience4j.retry.annotation.Retry;
 import java.net.URI;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -90,13 +92,11 @@ public class ProductService extends AbstractCircuitBreakFallbackHandler {
                 })
                 .getBody();
 
-        if (response == null || response.productCheckoutListVms() == null) {
-            throw new NotFoundException("PRODUCT_NOT_FOUND");
-        } else {
-            return response.productCheckoutListVms()
-                    .stream()
-                    .collect(Collectors.toMap(ProductCheckoutListVm::getId, Function.identity()));
-        }
+        return Optional.ofNullable(response)
+                .map(ProductGetCheckoutListVm::productCheckoutListVms)
+                .orElseThrow(() -> new NotFoundException(MessageCode.PRODUCT_NOT_FOUND))
+                .stream()
+                .collect(Collectors.toMap(ProductCheckoutListVm::getId, Function.identity()));
     }
 
     private List<ProductQuantityItem> buildProductQuantityItems(Set<OrderItemVm> orderItems) {

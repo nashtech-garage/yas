@@ -11,8 +11,10 @@ import com.yas.order.mapper.CheckoutMapper;
 import com.yas.order.model.Checkout;
 import com.yas.order.model.CheckoutItem;
 import com.yas.order.model.Order;
+import com.yas.order.model.OrderAddress;
 import com.yas.order.model.enumeration.CheckoutState;
 import com.yas.order.repository.CheckoutRepository;
+import com.yas.order.repository.OrderAddressRepository;
 import com.yas.order.utils.Constants;
 import com.yas.order.viewmodel.checkout.CheckoutItemPostVm;
 import com.yas.order.viewmodel.checkout.CheckoutItemVm;
@@ -22,9 +24,14 @@ import com.yas.order.viewmodel.checkout.CheckoutStatusPutVm;
 import com.yas.order.viewmodel.checkout.CheckoutVm;
 import com.yas.order.viewmodel.product.ProductCheckoutListVm;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -38,10 +45,15 @@ import org.springframework.util.CollectionUtils;
 @RequiredArgsConstructor
 public class CheckoutService {
 
+    private static final int MONEY_SCALE = 2;
+    private static final BigDecimal HUNDRED = BigDecimal.valueOf(100);
+
     private final CheckoutRepository checkoutRepository;
     private final OrderService orderService;
     private final ProductService productService;
     private final CheckoutMapper checkoutMapper;
+    private final OrderAddressRepository orderAddressRepository;
+    private final TaxService taxService;
 
     /**
      * Creates a new {@link Checkout} object in a PENDING state.
@@ -77,36 +89,117 @@ public class CheckoutService {
         List<CheckoutItem> checkoutItems = checkoutPostVm.checkoutItemPostVms()
                 .stream()
                 .map(checkoutMapper::toModel)
-                .map(item -> {
-                    item.setCheckout(checkout);
-                    return item;
-                }).toList();
+                .map(item -> attachCheckout(item, checkout))
+                .toList();
 
-        Map<Long, ProductCheckoutListVm> products
-                = productService.getProductInfomation(productIds, 0, productIds.size());
+        Map<Long, ProductCheckoutListVm> products = Optional
+                .ofNullable(productService.getProductInfomation(productIds, 0, productIds.size()))
+                .orElseGet(Map::of);
 
-        List<CheckoutItem> enrichedItems = enrichCheckoutItemsWithProductDetails(products, checkoutItems);
-        BigDecimal totalAmount = enrichedItems.stream()
-                .map(item -> item.getProductPrice().multiply(BigDecimal.valueOf(item.getQuantity())))
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        requireProductsExist(products, productIds);
+        Map<Long, BigDecimal> taxPercentByClassId
+                = resolveTaxPercentByClassId(checkoutPostVm.shippingAddressId(), products.values());
+
+        List<CheckoutItem> enrichedItems = enrichCheckoutItems(products, taxPercentByClassId, checkoutItems);
 
         checkout.setCheckoutItems(enrichedItems);
-        checkout.setTotalAmount(totalAmount);
+        checkout.setTotalAmount(calculateTotalAmount(enrichedItems));
+        checkout.setTotalTax(calculateTotalTax(enrichedItems));
     }
 
-    private List<CheckoutItem> enrichCheckoutItemsWithProductDetails(
+    private CheckoutItem attachCheckout(CheckoutItem checkoutItem, Checkout checkout) {
+        checkoutItem.setCheckout(checkout);
+        return checkoutItem;
+    }
+
+    private void requireProductsExist(Map<Long, ProductCheckoutListVm> products, Set<Long> productIds) {
+        productIds.stream()
+                .filter(productId -> !products.containsKey(productId))
+                .findFirst()
+                .ifPresent(this::throwProductNotFound);
+    }
+
+    private void throwProductNotFound(Long productId) {
+        throw new NotFoundException(MessageCode.PRODUCT_NOT_FOUND, productId);
+    }
+
+    private Map<Long, BigDecimal> resolveTaxPercentByClassId(
+            String shippingAddressId, Collection<ProductCheckoutListVm> products) {
+        return Optional.ofNullable(shippingAddressId)
+                .map(Long::valueOf)
+                .map(this::findAddress)
+                .map(address -> loadTaxPercentByClassId(products, address))
+                .orElseGet(Map::of);
+    }
+
+    private OrderAddress findAddress(Long addressId) {
+        return orderAddressRepository.findById(addressId)
+                .orElseThrow(() -> new NotFoundException(Constants.ErrorCode.ADDRESS_NOT_FOUND, addressId));
+    }
+
+    private Map<Long, BigDecimal> loadTaxPercentByClassId(
+            Collection<ProductCheckoutListVm> products, OrderAddress address) {
+        return products.stream()
+                .map(ProductCheckoutListVm::getTaxClassId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .collect(Collectors.toMap(Function.identity(), taxClassId -> getTaxPercent(taxClassId, address)));
+    }
+
+    private BigDecimal getTaxPercent(Long taxClassId, OrderAddress address) {
+        return Optional.ofNullable(taxService.getTaxPercentByAddress(
+                        taxClassId, address.getCountryId(), address.getStateOrProvinceId(), address.getZipCode()))
+                .map(BigDecimal::valueOf)
+                .orElse(BigDecimal.ZERO);
+    }
+
+    private List<CheckoutItem> enrichCheckoutItems(
             Map<Long, ProductCheckoutListVm> products,
+            Map<Long, BigDecimal> taxPercentByClassId,
             List<CheckoutItem> checkoutItems) {
-        return checkoutItems.stream().map(item -> {
-            ProductCheckoutListVm product = products.get(item.getProductId());
-            if (product == null) {
-                throw new NotFoundException(MessageCode.PRODUCT_NOT_FOUND, item.getProductId());
-            }
-            return item.toBuilder()
-                    .productName(product.getName())
-                    .productPrice(BigDecimal.valueOf(product.getPrice()))
-                    .build();
-        }).toList();
+        return checkoutItems.stream()
+                .map(item -> enrichCheckoutItem(item, products.get(item.getProductId()), taxPercentByClassId))
+                .toList();
+    }
+
+    private CheckoutItem enrichCheckoutItem(
+            CheckoutItem item, ProductCheckoutListVm product, Map<Long, BigDecimal> taxPercentByClassId) {
+        BigDecimal productPrice = BigDecimal.valueOf(product.getPrice());
+        BigDecimal taxPercent = resolveTaxPercent(product.getTaxClassId(), taxPercentByClassId);
+        return item.toBuilder()
+                .productName(product.getName())
+                .productPrice(productPrice)
+                .taxAmount(calculateTaxAmount(productPrice, item.getQuantity(), taxPercent))
+                .build();
+    }
+
+    private BigDecimal resolveTaxPercent(Long taxClassId, Map<Long, BigDecimal> taxPercentByClassId) {
+        return Optional.ofNullable(taxClassId)
+                .map(taxPercentByClassId::get)
+                .orElse(BigDecimal.ZERO);
+    }
+
+    private BigDecimal calculateTaxAmount(BigDecimal unitPrice, int quantity, BigDecimal taxPercent) {
+        return calculateLineAmount(unitPrice, quantity)
+                .multiply(taxPercent)
+                .divide(HUNDRED, MONEY_SCALE, RoundingMode.HALF_UP);
+    }
+
+    private BigDecimal calculateLineAmount(BigDecimal unitPrice, int quantity) {
+        return unitPrice.multiply(BigDecimal.valueOf(quantity)).setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+    }
+
+    private BigDecimal calculateTotalAmount(List<CheckoutItem> checkoutItems) {
+        return checkoutItems.stream()
+                .map(item -> calculateLineAmount(item.getProductPrice(), item.getQuantity()))
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+
+    private BigDecimal calculateTotalTax(List<CheckoutItem> checkoutItems) {
+        return checkoutItems.stream()
+                .map(CheckoutItem::getTaxAmount)
+                .filter(Objects::nonNull)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
     }
 
     public CheckoutVm getCheckoutPendingStateWithItemsById(String id) {
